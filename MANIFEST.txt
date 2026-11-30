@@ -1,0 +1,22 @@
+FINAL MERGED STR-02 ESP32-S3 TRIAL CAVITY PROJECT
+
+USB reader:
+  main/rfid_reader/rfid_reader.cpp
+  main/rfid_reader/rfid_reader.h
+
+Reusable Trial Cavity modules:
+  async-webserver, chip-info, eeprom-conf, http-config, input-config, led-config,
+  network-config, ota-server, output-config, timer-config, wifi-config
+
+USB dependencies declared in main/idf_component.yml:
+  espressif/usb_host_vcp ^1.0.0~5
+  espressif/usb_host_cp210x_vcp ^1.0.1
+
+Default RFID behavior:
+  RF power: 15 dBm
+  Continuous inventory: yes
+  Multi-tag parsing: yes
+  Per-EPC cooldown: 60 seconds
+  Inventory command: 06 FF 01 04 00 7E F3
+
+MQTT private key/certificate intentionally omitted.

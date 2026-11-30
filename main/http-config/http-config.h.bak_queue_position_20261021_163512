@@ -1,0 +1,47 @@
+#ifndef HTTP_CONFIG_H
+#define HTTP_CONFIG_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#include "rfid_reader/rfid_reader.h"
+
+/**
+ * @brief Initialize the HTTP Push module.
+ *        Spawns the background task to process the tag queue.
+ */
+void http_push_init(void);
+
+/**
+ * @brief Enqueue a newly scanned tag to be transmitted via HTTP POST.
+ * 
+ * @param tag_data Pointer to the RFID tag data structure.
+ * @return true if enqueued successfully, false if the queue is full.
+ */
+bool http_push_enqueue(const rfid_tag_data_t *tag_data);
+
+/**
+ * @brief Notify the HTTP push task that network has reconnected so it can resume queue flushing.
+ */
+void http_push_notify_reconnect(void);
+
+/**
+ * @brief Clear / flush all pending EPCs from RAM and SPIFFS persistent queue.
+ * 
+ * @return true if cleared successfully, false otherwise.
+ */
+bool http_push_clear_queue(void);
+
+/**
+ * @brief Get total number of pending records in queue (RAM batch + SPIFFS).
+ * 
+ * @return Number of pending records.
+ */
+uint32_t http_push_get_queue_count(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // HTTP_CONFIG_H

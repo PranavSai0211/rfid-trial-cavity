@@ -1,0 +1,2413 @@
+#include <stdio.h>
+#include <memory>
+#include <time.h>
+#include "async-webserver/async-webserver.h"
+#include "rfid_reader/rfid_reader.h"
+#include "ESPAsyncWebServer.h"
+#include "chip-info/chip-info.h"
+#include "network-config/network-config.h"
+#include "eeprom-conf/eeprom-conf.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "led-config/led-config.h"
+#include "SPIFFS.h"
+#include "ver-mgmt/ver-mgmt.h"
+#include "ESPmDNS.h"
+// #include "mqtt-config/mqtt-config.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "http-config/http-config.h"
+#include "wifi-config/wifi-config.h"
+
+static const char *TAG = "WEBSERVER";
+
+AsyncWebServer Asy_server(80);
+AsyncWebServer Asy_server_8080(8080);
+
+#ifdef ENABLE_REMOTE_LOG
+char log_buffer[LOG_BUFFER_SIZE];
+int log_index = 0;
+#endif
+
+#ifdef ENABLE_REMOTE_LOG
+
+static SemaphoreHandle_t g_log_buffer_mutex = nullptr;
+static SemaphoreHandle_t g_log_storage_mutex = nullptr;
+static size_t g_persisted_log_index = 0;
+static char g_persisted_date[16] = {0};
+
+static String get_log_filename_days_ago(int days_ago)
+{
+  time_t now = time(nullptr);
+
+  if (now < 1577836800)
+    return "/rfidlog_unknown.log";
+
+  now -= static_cast<time_t>(days_ago) * 86400;
+
+  struct tm tm_day;
+  if (localtime_r(&now, &tm_day) == nullptr)
+    return "/rfidlog_unknown.log";
+
+  char filename[40];
+  strftime(filename, sizeof(filename),
+           "/rfidlog_%Y%m%d.log", &tm_day);
+
+  return String(filename);
+}
+
+static String get_current_log_filename()
+{
+  return get_log_filename_days_ago(0);
+}
+
+static void cleanup_old_persistent_logs()
+{
+  if (g_log_storage_mutex == nullptr)
+    return;
+
+  if (xSemaphoreTake(g_log_storage_mutex,
+                     pdMS_TO_TICKS(2000)) != pdTRUE)
+    return;
+
+  for (int days = 7; days <= 60; days++)
+  {
+    String path = get_log_filename_days_ago(days);
+
+    if (path != "/rfidlog_unknown.log" &&
+        SPIFFS.exists(path))
+    {
+      SPIFFS.remove(path);
+    }
+  }
+
+  xSemaphoreGive(g_log_storage_mutex);
+}
+
+static void persist_new_log_data()
+{
+  if (g_log_buffer_mutex == nullptr ||
+      g_log_storage_mutex == nullptr)
+    return;
+
+  char current_date[16] = "unknown";
+
+  time_t now = time(nullptr);
+  struct tm tm_now;
+
+  if (now >= 1577836800 &&
+      localtime_r(&now, &tm_now) != nullptr)
+  {
+    strftime(current_date,
+             sizeof(current_date),
+             "%Y%m%d",
+             &tm_now);
+  }
+
+  char copy_buffer[4096];
+  size_t copy_start = 0;
+  size_t copy_length = 0;
+
+  if (xSemaphoreTake(g_log_buffer_mutex,
+                     pdMS_TO_TICKS(100)) != pdTRUE)
+    return;
+
+  if (strcmp(current_date, g_persisted_date) != 0)
+  {
+    strncpy(g_persisted_date,
+            current_date,
+            sizeof(g_persisted_date) - 1);
+
+    g_persisted_date[
+        sizeof(g_persisted_date) - 1] = '\0';
+
+    g_persisted_log_index = 0;
+  }
+
+  if (static_cast<size_t>(log_index) <
+      g_persisted_log_index)
+  {
+    g_persisted_log_index = 0;
+  }
+
+  if (static_cast<size_t>(log_index) >
+      g_persisted_log_index)
+  {
+    copy_start = g_persisted_log_index;
+    copy_length =
+        static_cast<size_t>(log_index) - copy_start;
+
+    if (copy_length > sizeof(copy_buffer) - 1)
+      copy_length = sizeof(copy_buffer) - 1;
+
+    memcpy(copy_buffer,
+           log_buffer + copy_start,
+           copy_length);
+
+    copy_buffer[copy_length] = '\0';
+  }
+
+  xSemaphoreGive(g_log_buffer_mutex);
+
+  if (copy_length == 0)
+    return;
+
+  String path = get_current_log_filename();
+
+  if (xSemaphoreTake(g_log_storage_mutex,
+                     pdMS_TO_TICKS(2000)) != pdTRUE)
+    return;
+
+  File file = SPIFFS.open(path, FILE_APPEND);
+
+  if (!file)
+    file = SPIFFS.open(path, FILE_WRITE);
+
+  size_t written = 0;
+
+  if (file)
+  {
+    written = file.write(
+        reinterpret_cast<const uint8_t *>(copy_buffer),
+        copy_length);
+
+    file.flush();
+    file.close();
+  }
+
+  xSemaphoreGive(g_log_storage_mutex);
+
+  if (written == copy_length)
+  {
+    if (xSemaphoreTake(g_log_buffer_mutex,
+                       pdMS_TO_TICKS(100)) == pdTRUE)
+    {
+      if (static_cast<size_t>(log_index) >=
+          copy_start + copy_length)
+      {
+        g_persisted_log_index =
+            copy_start + copy_length;
+      }
+      else
+      {
+        g_persisted_log_index = 0;
+      }
+
+      xSemaphoreGive(g_log_buffer_mutex);
+    }
+  }
+}
+
+static void log_persist_task(void *param)
+{
+  (void)param;
+
+  uint32_t last_cleanup_ms = 0;
+
+  while (true)
+  {
+    persist_new_log_data();
+
+    uint32_t now_ms = millis();
+
+    if ((now_ms - last_cleanup_ms) > 600000)
+    {
+      cleanup_old_persistent_logs();
+      last_cleanup_ms = now_ms;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+}
+
+static bool create_7day_log_bundle()
+{
+  const String bundle_path =
+      "/Trial_Cavity_Last_7_Days_Logs.txt";
+
+  persist_new_log_data();
+
+  if (g_log_storage_mutex == nullptr)
+    return false;
+
+  if (xSemaphoreTake(g_log_storage_mutex,
+                     pdMS_TO_TICKS(5000)) != pdTRUE)
+    return false;
+
+  SPIFFS.remove(bundle_path);
+
+  File output =
+      SPIFFS.open(bundle_path, FILE_WRITE);
+
+  if (!output)
+  {
+    xSemaphoreGive(g_log_storage_mutex);
+    return false;
+  }
+
+  output.println(
+      "==============================================");
+  output.println(
+      "TAGID TRIAL CAVITY - LAST 7 DAYS LOGS");
+  output.println(
+      "==============================================");
+  output.println();
+
+  for (int days = 6; days >= 0; days--)
+  {
+    String path = get_log_filename_days_ago(days);
+
+    if (path == "/rfidlog_unknown.log" ||
+        !SPIFFS.exists(path))
+      continue;
+
+    output.println(
+        "==============================================");
+    output.print("LOG FILE: ");
+    output.println(path);
+    output.println(
+        "==============================================");
+
+    File input =
+        SPIFFS.open(path, FILE_READ);
+
+    if (input)
+    {
+      uint8_t buffer[2048];
+
+      while (input.available())
+      {
+        size_t n =
+            input.read(buffer, sizeof(buffer));
+
+        if (n > 0)
+          output.write(buffer, n);
+      }
+
+      input.close();
+    }
+
+    output.println();
+  }
+
+  output.println(
+      "========== END OF 7-DAY LOG EXPORT ==========");
+
+  output.flush();
+  output.close();
+
+  xSemaphoreGive(g_log_storage_mutex);
+
+  return true;
+}
+
+#endif
+
+const char *http_username = "Iam";
+const char *http_password = "Iam_123";
+const char *register_username = "mqtt-set";
+const char *register_password = "mqtt-set123#@!";
+
+byte C_SaveConfigHTTP = 0;
+byte F_ResetDevice = 0;
+
+bool F_irReceiverCommand = false;
+
+String iniPath = "/commands.ini";
+// char logBuffer[LOG_BUFFER_SIZE];
+size_t ESP_LOGIndex = 0;
+// Function to add logs to the buffer
+
+#ifdef ENABLE_REMOTE_LOG
+void check_and_clear_log_buffer()
+{
+  if (log_index >= LOG_CLEAR_THRESHOLD)
+  {
+    memset(log_buffer, 0, LOG_BUFFER_SIZE); // Clear the buffer
+    log_index = 0;                          // Reset the index
+  }
+}
+
+// Function to filter out ANSI escape sequences (color codes)
+void strip_ansi_escape_codes(char *dest, const char *src)
+{
+  while (*src)
+  {
+    if (*src == '\033')
+    { // If escape sequence is found
+      // Skip until 'm' (end of color code)
+      while (*src && *src != 'm')
+      {
+        src++;
+      }
+      src++; // Skip 'm'
+    }
+    else
+    {
+      *dest++ = *src++;
+    }
+  }
+  *dest = '\0'; // Null-terminate the destination string
+}
+
+// Custom log handler to capture logs in the buffer without ANSI escape codes and print to Serial
+int log_handler(const char *format, va_list args)
+{
+  char temp_buffer[256]; // Temporary buffer for a single log message
+  va_list args_copy;
+  va_copy(args_copy, args);
+
+  // Format the log message
+  int len = vsnprintf(temp_buffer, sizeof(temp_buffer), format, args);
+  if (len > 0)
+  {
+    check_and_clear_log_buffer();
+    // Ensure the log message fits in the main log buffer
+    if (log_index + len >= LOG_BUFFER_SIZE)
+    {
+      len = LOG_BUFFER_SIZE - log_index - 1; // Truncate if needed
+    }
+
+    // Strip ANSI escape codes and store in the main log buffer
+    strip_ansi_escape_codes(log_buffer + log_index, temp_buffer);
+    log_index += strlen(log_buffer + log_index);
+
+    // Ensure the log buffer is null-terminated
+    log_buffer[log_index] = '\0';
+  }
+
+  // Also output to physical Serial monitor
+  vprintf(format, args_copy);
+  va_end(args_copy);
+
+  return len;
+}
+
+void init_custom_logging()
+{
+  g_log_buffer_mutex = xSemaphoreCreateMutex();
+  g_log_storage_mutex = xSemaphoreCreateMutex();
+
+  ESP_LOGI(TAG, "Initialising Custom Logging");
+  esp_log_set_vprintf(log_handler);
+
+  if (g_log_storage_mutex != nullptr)
+  {
+    xTaskCreate(
+        log_persist_task,
+        "log_persist",
+        4096,
+        nullptr,
+        3,
+        nullptr);
+  }
+
+  cleanup_old_persistent_logs();
+}
+
+void web_log_print(const char *format, ...)
+{
+  char temp_buffer[256];
+  va_list args;
+  va_start(args, format);
+  int len = vsnprintf(temp_buffer, sizeof(temp_buffer), format, args);
+  va_end(args);
+
+  if (len > 0)
+  {
+    check_and_clear_log_buffer();
+    if (log_index + len >= LOG_BUFFER_SIZE)
+    {
+      len = LOG_BUFFER_SIZE - log_index - 1;
+    }
+    strip_ansi_escape_codes(log_buffer + log_index, temp_buffer);
+    log_index += strlen(log_buffer + log_index);
+    log_buffer[log_index] = '\0';
+  }
+
+  va_list args_print;
+  va_start(args_print, format);
+  vprintf(format, args_print);
+  va_end(args_print);
+}
+
+void clear_log_buffer()
+{
+  memset(log_buffer, 0, LOG_BUFFER_SIZE); // Clear the buffer
+  log_index = 0;                          // Reset the index
+}
+#endif
+
+String cssButton(String route, String text)
+{
+  String button = "\
+  <button \
+    onclick=\"window.location.href='" +
+                  route + "'\" \
+    style=\"\
+        display: inline-block;\
+        background-color: #00563c; \
+        color: white; \
+        text-align: center; \
+        font-weight: bold;\
+        width: 150px; \
+        height: 50px; \
+        border: none; \
+        border-radius: 5px; \
+        margin: 8px 0; \
+        cursor: pointer;\">" +
+                  text + "</button>";
+
+  return button;
+}
+
+String cssH1line = "<h1 style='color: #00563c;'>-----------------------------------------------------------------------------</h1>";
+
+/**************************************************************************************************************************************************/
+
+String indexPage(String h1, String message, String button, String route)
+{
+
+  String index_html = " \
+  <html lang='en'> \
+  <head> \
+      <meta charset='UTF-8'> \
+      <meta name='viewport' content='width=device-width, initial-scale=1.0'> \
+      <meta http-equiv='refresh' content='6;url=" + route + "'> \
+      <title>Trial_Room</title> \
+      <style> \
+          body { \
+              font-family: Arial, sans-serif; \
+              background-color: #f0f0f0; \
+              text-align: center; \
+              padding: 50px; \
+          } \
+          h1 { \
+              color: #333; \
+          } \
+          label { \
+              font-size: 1.2em; \
+              color: #666; \
+          } \
+          button { \
+              background-color: #00563c; \
+              color: white; \
+              padding: 15px 32px; \
+              text-align: center; \
+              font-size: 16px; \
+              border: none; \
+              border-radius: 5px; \
+              cursor: pointer; \
+              transition: background-color 0.3s ease; \
+          } \
+          button:hover { \
+              background-color: #45a049; \
+          } \
+          .container { \
+              margin: auto; \
+              width: 50%; \
+              background-color: white; \
+              padding: 20px; \
+              border-radius: 10px; \
+              box-shadow: 0px 0px 10px 0px rgba(0, 0, 0, 0.1); \
+          } \
+      </style> \
+  </head> \
+  <body> \
+      <div class='container'> \
+          <h1>" + h1 + "</h1>  \
+          <h2>" + message +
+                      "</h2><br>\
+          <button onclick=\"window.location.href='" +
+                      route + "';\">" + button + "</button> \
+          <p style='font-size:13px; color:#777; margin-top:15px;'>Automatically redirecting in 6 seconds...</p> \
+      </div> \
+  </body> \
+  </html> ";
+
+  return index_html;
+}
+
+/**************************************************************************************************************************************************/
+
+String cssStyle = R"raw(<style>
+    body {
+      font-family: Arial, sans-serif;
+      background-color: #f0f0f0;
+      margin: 10px 20px;
+    }
+    div {
+      margin-bottom: 10px;
+    }
+    h1 {
+      font-size: 130%;
+      text-align: left;
+      color: #00563c;
+      margin-top: 20px;
+    }
+    h2 {
+      font-size: 110%;
+      margin: 0 0 10px 0;
+      color: #333;
+    }
+    form {
+      display: flex;
+      justify-content: flex-start;
+      align-items: center;
+      margin: 4px 0;
+    }
+    label {
+      display: inline-block;
+      font-weight: bold;
+      width: 300px;
+      text-align: left;
+    }
+    input, select {
+      background-color: white;
+      display: inline-block;
+      font-weight: bold;
+      font-size: 14px;
+      letter-spacing: 0.35px;
+      height: 28px;
+      width: 190px;
+      color: black;
+      text-align: center;
+      margin: 0.3rem;
+      border: 1px solid #ccc;
+      border-radius: 4px;
+    }
+    button, .submit-button {
+      display: inline-block;
+      min-width: 100px;
+      height: 28px;
+      text-align: center;
+      background-color: #00563c;
+      color: white;
+      border: none;
+      border-radius: 5px;
+      cursor: pointer;
+      font-weight: bold;
+      padding: 0 12px;
+      transition: background-color 0.2s ease;
+    }
+    button:hover, .submit-button:hover {
+      background-color: #007552;
+    }
+    .card {
+      background: white;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      padding: 15px;
+      margin: 12px 0;
+      box-shadow: 0 2px 4px rgba(0,0,0,0.05);
+    }
+    .badge-stat {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .stat-box {
+      flex: 1;
+      min-width: 140px;
+      background: #f8f9fa;
+      border: 1px solid #e9ecef;
+      border-radius: 6px;
+      padding: 10px;
+      text-align: center;
+    }
+    .stat-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      color: #6c757d;
+      font-weight: bold;
+    }
+    .stat-value {
+      font-size: 18px;
+      font-weight: bold;
+      margin-top: 4px;
+      color: #212529;
+    }
+    .table-feed {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 8px;
+      font-size: 13px;
+    }
+    .table-feed th {
+      background: #00563c;
+      color: white;
+      padding: 8px;
+      text-align: left;
+    }
+    .table-feed td {
+      padding: 8px;
+      border-bottom: 1px solid #eee;
+      text-align: left;
+    }
+    .table-feed tr:nth-child(even) { background-color: #fcfcfc; }
+    .terminal-box {
+      background: #1e1e1e;
+      color: #d4d4d4;
+      font-family: monospace;
+      font-size: 12px;
+      padding: 12px;
+      border-radius: 6px;
+      height: 260px;
+      overflow-y: scroll;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+</style>)raw";
+
+static const int TOTAL_CONFIG_SECTIONS = 10;
+
+String getConfigPageSection(int section)
+{
+  switch (section)
+  {
+  case 0:
+  {
+    String html = "<!DOCTYPE HTML><html><head>"
+                  "<title>iESG Configuration</title>"
+                  "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+    html += cssStyle;
+    html += "</head><body>"
+            "<h1>Device Configuration & Live RFID Dashboard</h1>";
+    html += cssH1line;
+    return html;
+  }
+  case 1:
+  {
+    String html = "<div class='card'>"
+                  "<h2>Live RFID Reader Dashboard</h2>"
+                  "<div class='badge-stat'>";
+
+    rfid_telemetry_t page_telem = rfid_reader_get_telemetry();
+    const char *last_epc = (page_telem.last_scanned_epc[0] != '\0') ? page_telem.last_scanned_epc : "N/A";
+    const char *last_time = (page_telem.last_scanned_time[0] != '\0') ? page_telem.last_scanned_time : "N/A";
+    bool rfid_conn = rfid_reader_is_connected();
+
+    char buf[256];
+    snprintf(buf, sizeof(buf), "<div class='stat-box'><div class='stat-title'>Reader Status</div><div class='stat-value' id='rfid_status_badge' style='color:%s;'>%s</div></div>",
+             rfid_conn ? "green" : "red", rfid_conn ? "CONNECTED" : "DISCONNECTED");
+    html += buf;
+
+    snprintf(buf, sizeof(buf), "<div class='stat-box'><div class='stat-title'>Total Scanned Tags</div><div class='stat-value' id='rfid_total_scanned'>%lu</div></div>",
+             (unsigned long)page_telem.total_scanned_count);
+    html += buf;
+
+    snprintf(buf, sizeof(buf), "<div class='stat-box'><div class='stat-title'>Unique EPCs</div><div class='stat-value' id='rfid_unique_scanned'>%lu</div></div>",
+             (unsigned long)page_telem.unique_scanned_count);
+    html += buf;
+
+    snprintf(buf, sizeof(buf), "<div class='stat-box'><div class='stat-title'>HTTP Queue Depth</div><div class='stat-value' id='rfid_queue_count'>%u / 30000</div></div>",
+             (unsigned int)http_push_get_queue_count());
+    html += buf;
+
+    snprintf(buf, sizeof(buf), "<div class='stat-box'><div class='stat-title'>Last Scanned EPC</div><div class='stat-value' id='rfid_last_epc' style='font-size:14px; font-family:monospace;'>%s</div></div>",
+             last_epc);
+    html += buf;
+
+    snprintf(buf, sizeof(buf), "<div class='stat-box'><div class='stat-title'>Last Scanned Time</div><div class='stat-value' id='rfid_last_time' style='font-size:14px;'>%s</div></div>",
+             last_time);
+    html += buf;
+
+    html += "</div>";
+    return html;
+  }
+  case 2:
+  {
+    String html = "<h3 style='margin-top:15px; margin-bottom:8px; font-size:14px;'>Recent Scanned Tags Feed</h3>"
+                  "<div style='overflow-x:auto;'>"
+                  "<table class='table-feed'>"
+                  "<thead><tr><th style='width:40px;'>#</th><th>EPC</th><th>Timestamp</th><th style='width:90px;'>Status</th></tr></thead>"
+                  "<tbody id='rfid_recent_table'>";
+
+    rfid_recent_tag_t recent_init[RFID_RECENT_TAGS_MAX];
+    size_t init_cnt = rfid_reader_get_recent_tags(recent_init, RFID_RECENT_TAGS_MAX);
+    if (init_cnt == 0) {
+      html += "<tr><td colspan='4' style='text-align:center; padding:10px; color:#777;'>No tags scanned yet</td></tr>";
+    } else {
+      char row[256];
+      for (size_t i = 0; i < init_cnt; i++) {
+        const char *status_badge = recent_init[i].matched ? "<span style='color:green; font-weight:bold;'>MATCHED</span>" : "<span style='color:#a00000; font-weight:bold;'>FILTERED</span>";
+        snprintf(row, sizeof(row), "<tr><td>%u</td><td style='font-family:monospace; font-weight:bold;'>%s</td><td>%s</td><td>%s</td></tr>",
+                 (unsigned int)(i + 1), recent_init[i].epc, recent_init[i].time, status_badge);
+        html += row;
+      }
+    }
+    html += "</tbody></table></div></div>";
+    return html;
+  }
+  case 3:
+  {
+    String html = "<script>\
+function fetchTelemetry() {\
+  fetch('/api/telemetry')\
+    .then(function(r) { return r.json(); })\
+    .then(function(data) {\
+      var badge = document.getElementById('rfid_status_badge');\
+      if (badge) {\
+        badge.innerText = data.connected ? 'CONNECTED' : 'DISCONNECTED';\
+        badge.style.color = data.connected ? 'green' : 'red';\
+      }\
+      var total = document.getElementById('rfid_total_scanned');\
+      if (total) total.innerText = data.total_scanned;\
+      var uniq = document.getElementById('rfid_unique_scanned');\
+      if (uniq) uniq.innerText = data.unique_scanned;\
+      var q = document.getElementById('rfid_queue_count');\
+      if (q) q.innerText = data.queue_count + ' / 30000';\
+      var epc = document.getElementById('rfid_last_epc');\
+      if (epc) epc.innerText = data.last_epc;\
+      var t = document.getElementById('rfid_last_time');\
+      if (t) t.innerText = data.last_time;\
+      var tbody = document.getElementById('rfid_recent_table');\
+      if (tbody && data.recent_tags) {\
+        if (data.recent_tags.length === 0) {\
+          tbody.innerHTML = \"<tr><td colspan='4' style='text-align:center; padding:10px; color:#777;'>No tags scanned yet</td></tr>\";\
+        } else {\
+          var rows = '';\
+          for (var i = 0; i < data.recent_tags.length; i++) {\
+            var it = data.recent_tags[i];\
+            var sb = it.matched ? \"<span style='color:green; font-weight:bold;'>MATCHED</span>\" : \"<span style='color:#a00000; font-weight:bold;'>FILTERED</span>\";\
+            rows += \"<tr><td>\" + (i + 1) + \"</td><td style='font-family:monospace; font-weight:bold;'>\" + it.epc + \"</td><td>\" + it.time + \"</td><td>\" + sb + \"</td></tr>\";\
+          }\
+          tbody.innerHTML = rows;\
+        }\
+      }\
+      var wBadge = document.getElementById('wifi_status_val');\
+      if (wBadge) {\
+        wBadge.innerText = data.wifi_connected ? 'CONNECTED' : 'DISCONNECTED';\
+        wBadge.style.color = data.wifi_connected ? 'green' : 'red';\
+      }\
+      var wSsid = document.getElementById('wifi_ssid_val');\
+      if (wSsid) wSsid.innerText = data.wifi_connected ? data.wifi_ssid : 'None';\
+      var wIp = document.getElementById('wifi_ip_val');\
+      if (wIp) wIp.innerText = data.wifi_ip;\
+      var wSync = document.getElementById('wifi_sync_val');\
+      if (wSync) {\
+        wSync.innerText = data.queue_count + ' tags';\
+        wSync.style.color = data.queue_count > 0 ? '#e65100' : 'green';\
+      }\
+    })\
+    .catch(function(e) { console.error('Telemetry fetch error:', e); });\
+}\
+setInterval(fetchTelemetry, 1000);\
+</script>";
+    html += cssH1line;
+    html += "</p>";
+    return html;
+  }
+  case 4:
+  {
+    const bool is_wifi_connected = (WiFi.status() == WL_CONNECTED);
+    const uint32_t curr_queue = http_push_get_queue_count();
+
+    String html = "<div class='card' style='background:#ffffff; border-left:4px solid #00563c; margin-bottom:20px; padding:15px; border-radius:6px; box-shadow:0 2px 4px rgba(0,0,0,0.1);'>"
+                  "<h2 style='margin-top:0; color:#00563c;'>Wi-Fi Connection & Cloud Sync</h2>";
+
+    html += "<div class='badge-stat' style='margin-bottom:15px;'>";
+    html += "<div class='stat-box'><div class='stat-title'>Wi-Fi Status</div><div class='stat-value' id='wifi_status_val' style='color:";
+    html += is_wifi_connected ? "green" : "red";
+    html += ";'>";
+    html += is_wifi_connected ? "CONNECTED" : "DISCONNECTED";
+    html += "</div></div>";
+
+    html += "<div class='stat-box'><div class='stat-title'>Connected SSID</div><div class='stat-value' id='wifi_ssid_val'>";
+    html += is_wifi_connected ? WiFi.SSID() : "None";
+    html += "</div></div>";
+
+    html += "<div class='stat-box'><div class='stat-title'>Station IP</div><div class='stat-value' id='wifi_ip_val'>";
+    html += is_wifi_connected ? WiFi.localIP().toString() : "N/A";
+    html += "</div></div>";
+
+    html += "<div class='stat-box'><div class='stat-title'>Tags Pending Sync</div><div class='stat-value' id='wifi_sync_val' style='color:";
+    html += curr_queue > 0 ? "#e65100" : "green";
+    html += ";'>";
+    html += String(curr_queue) + " tags</div></div>";
+    html += "</div>";
+
+    // Section 1: Connect to Stored Wi-Fi
+    html += "<div style='border:1px solid #ddd; border-radius:5px; padding:12px; margin-bottom:12px; background:#f9f9f9;'>";
+    html += "<b style='font-size:15px; color:#333;'>1. Connect to Stored Wi-Fi (Store Network)</b>";
+    html += "<p style='margin:6px 0 10px 0; color:#555;'>Currently Stored SSID: <b style='color:#00563c;'>";
+    html += MyConf.E_SSID;
+    html += "</b></p>";
+    html += "<form action='/wifi_connect' method='POST' style='display:inline; margin:0;'>";
+    html += "<input type='hidden' name='action' value='stored'>";
+    html += "<button type='submit' style='background-color:#00563c; color:white; padding:8px 16px; border:none; border-radius:4px; font-weight:bold; cursor:pointer;'>CONNECT TO STORE WI-FI & SYNC</button>";
+    html += "</form>";
+    html += "<form action='/sync_now' method='POST' style='display:inline; margin:0 0 0 10px;'>";
+    html += "<button type='submit' style='background-color:#007acc; color:white; padding:8px 16px; border:none; border-radius:4px; font-weight:bold; cursor:pointer;'>SYNC PENDING QUEUE NOW</button>";
+    html += "</form>";
+    html += "</div>";
+
+    // Section 2: Connect to New / Different Wi-Fi Network
+    html += "<div style='border:1px solid #ddd; border-radius:5px; padding:12px; background:#f9f9f9;'>";
+    html += "<b style='font-size:15px; color:#333;'>2. Connect to New / Different Wi-Fi Network</b>";
+    html += "<p style='margin:6px 0 10px 0; color:#555;'>Enter Wi-Fi network credentials to save into memory and connect immediately:</p>";
+    html += "<form action='/wifi_connect' method='POST' style='margin:0;'>";
+    html += "<input type='hidden' name='action' value='new'>";
+    html += "<div style='margin-bottom:8px;'>";
+    html += "<label style='display:inline-block; width:130px; font-weight:bold;'>Network SSID:</label>";
+    html += "<input type='text' name='ssid' value='";
+    html += MyConf.E_SSID;
+    html += "' required style='padding:6px; width:220px; border:1px solid #ccc; border-radius:4px;'>";
+    html += "</div>";
+    html += "<div style='margin-bottom:8px;'>";
+    html += "<label style='display:inline-block; width:130px; font-weight:bold;'>Password:</label>";
+    html += "<input type='password' name='pass' placeholder='Enter Wi-Fi Password' style='padding:6px; width:220px; border:1px solid #ccc; border-radius:4px;'>";
+    html += "</div>";
+    html += "<div style='margin-bottom:12px;'>";
+    html += "<label style='display:inline-block; width:130px; font-weight:bold;'>IP Mode:</label>";
+    html += "<select name='dhcp' style='padding:6px; border:1px solid #ccc; border-radius:4px;'>";
+    html += "<option value='1' ";
+    if (MyConf.E_DHCP) html += "selected";
+    html += ">DHCP (Automatic IP)</option>";
+    html += "<option value='0' ";
+    if (!MyConf.E_DHCP) html += "selected";
+    html += ">Static IP</option>";
+    html += "</select>";
+    html += "</div>";
+    html += "<button type='submit' style='background-color:#00563c; color:white; padding:9px 18px; border:none; border-radius:4px; font-weight:bold; cursor:pointer;'>SAVE, CONNECT & SYNC</button>";
+    html += "</form>";
+    html += "</div>";
+    html += "</div>";
+    html += cssH1line;
+    html += "</p>";
+    return html;
+  }
+  case 5:
+  {
+    String sModel = Model;
+    String sVersion = Version;
+    String sSerialNumber = String(MyConf.E_SERIAL_NUMBER);
+    IPAddress ip = WiFi.localIP();
+    String ipStr = String(ip[0]) + '.' + String(ip[1]) + '.' + String(ip[2]) + '.' + String(ip[3]);
+    String sNO_Of_AP = String(No_Of_Channel);
+    String sSTA_status = String(wifiSTAStatus);
+
+    String sSignalStrength = String(rssi_network_strenght_dBm) + " dBm";
+    String sSignalStrenghtStatus;
+
+    if (rssi_network_strenght_dBm >= -30) {
+      sSignalStrenghtStatus = "Excellent";
+    } else if (rssi_network_strenght_dBm >= -50) {
+      sSignalStrenghtStatus = "Good";
+    } else if (rssi_network_strenght_dBm >= -70) {
+      sSignalStrenghtStatus = "Fair";
+    } else {
+      sSignalStrenghtStatus = "Weak";
+    }
+
+    struct devParams {
+      const char *paraName;
+      String paraVar;
+    };
+
+#define MAX_DEV_PARAMS 11
+    devParams devPara[MAX_DEV_PARAMS] = {
+        {"Model", sModel},
+        {"Version", sVersion},
+        {"Serial Number", sSerialNumber},
+        {"Release Date", sVerDate},
+        {"Release Time", sVerTime},
+        {"MAC Address", C_MAC_str},
+        {"STA Status", sSTA_status},
+        {"STA IP Address", ipStr},
+        {"WiFi Signal Strength", sSignalStrength},
+        {"WiFi Signal Status", sSignalStrenghtStatus},
+        {"Devices connected", sNO_Of_AP}
+    };
+
+    String html = "<h1>Device and Network Information</h1></p>";
+    for (int i = 0; i < MAX_DEV_PARAMS; i++) {
+      html += "<form action='/get'><label>";
+      html += devPara[i].paraName;
+      html += "</label><input type='text' value='";
+      html += devPara[i].paraVar;
+      html += "' disabled/></p></form>";
+    }
+    html += cssH1line;
+    html += "</p>";
+    return html;
+  }
+  case 6:
+  {
+    String html = "<h1>Device Configurations</h1></p>";
+    char tStr[256];
+    char fBuf[512];
+    for (int k = 0; k < MAX_OTHER_PARA; k++) {
+      String para = OtherSysPara[k].ParaName;
+      getParameter(k, tStr);
+      if (OtherSysPara[k].enable == 1) {
+        if (OtherSysPara[k].Settable == 1) {
+          if (OtherSysPara[k].command == MYCONF_RFID_WORK_MODE_COMMAND) {
+            int val = atoi(tStr);
+            const char *opt0 = (val == 0) ? "selected" : "";
+            const char *opt1 = (val == 1) ? "selected" : "";
+            snprintf(fBuf, sizeof(fBuf),
+                     "<form action='/get'><label>%s</label>"
+                     "<select name='%s'>"
+                     "<option value='0' %s>Answer Mode</option>"
+                     "<option value='1' %s>Active Mode</option>"
+                     "</select>"
+                     "<input type='submit' class='submit-button' value='Submit'></p></form>",
+                     para.c_str(), para.c_str(), opt0, opt1);
+            html += fBuf;
+          } else if (OtherSysPara[k].command == MYCONF_WIFI_LED_ENABLE_COMMAND ||
+                     OtherSysPara[k].command == MYCONF_READER_LED_ENABLE_COMMAND ||
+                     OtherSysPara[k].command == MYCONF_READER_BUZZER_ENABLE_COMMAND) {
+            int val = atoi(tStr);
+            const char *opt0 = (val == 0) ? "selected" : "";
+            const char *opt1 = (val == 1) ? "selected" : "";
+            snprintf(fBuf, sizeof(fBuf),
+                     "<form action='/get'><label>%s</label>"
+                     "<select name='%s'>"
+                     "<option value='1' %s>Enabled</option>"
+                     "<option value='0' %s>Disabled</option>"
+                     "</select>"
+                     "<input type='submit' class='submit-button' value='Submit'></p></form>",
+                     para.c_str(), para.c_str(), opt1, opt0);
+            html += fBuf;
+          } else if (OtherSysPara[k].command == MYCONF_READER_TYPE_COMMAND) {
+            int val = atoi(tStr);
+            const char *opt0 = (val == 0) ? "selected" : "";
+            const char *opt1 = (val == 1) ? "selected" : "";
+            snprintf(fBuf, sizeof(fBuf),
+                     "<form action='/get'><label>%s</label>"
+                     "<select name='%s'>"
+                     "<option value='0' %s>STR-02 USB</option>"
+                     "<option value='1' %s>DR90X</option>"
+                     "</select>"
+                     "<input type='submit' class='submit-button' value='Submit'></p></form>",
+                     para.c_str(), para.c_str(), opt0, opt1);
+            html += fBuf;
+          } else {
+            snprintf(fBuf, sizeof(fBuf),
+                     "<form action='/get'><label>%s</label>"
+                     "<input type='text' name='%s' value='%s'>"
+                     "<input type='submit' class='submit-button' value='Submit'></p></form>",
+                     para.c_str(), para.c_str(), tStr);
+            html += fBuf;
+          }
+        } else {
+          snprintf(fBuf, sizeof(fBuf),
+                   "<form action='/get'><label>%s</label>"
+                   "<input type='text' value='%s' disabled/></p></form>",
+                   para.c_str(), tStr);
+          html += fBuf;
+        }
+      }
+    }
+    html += cssH1line;
+    html += "</p>";
+    return html;
+  }
+  case 7:
+  {
+    const bool wifi_conn = (WiFi.status() == WL_CONNECTED);
+    const bool reader_conn = rfid_reader_is_connected();
+    const char *wifi_status = wifi_conn ? "CONNECTED" : "DISCONNECTED";
+    const char *reader_status = reader_conn ? "CONNECTED" : "DISCONNECTED";
+    const char *wifi_led_cfg = MyConf.E_WIFI_LED_ENABLE ? "ENABLED" : "DISABLED";
+    const char *reader_led_cfg = MyConf.E_READER_LED_ENABLE ? "ENABLED" : "DISABLED";
+
+    String html = "<h1>LED Indicators</h1>";
+    char cardBuf[1024];
+    snprintf(cardBuf, sizeof(cardBuf),
+             "<div class='card'>"
+             "<p><b>Wi-Fi LED</b> &nbsp; GPIO 15 &nbsp; | &nbsp; Configuration: <b>%s</b> &nbsp; | &nbsp; Wi-Fi Status: <b>%s</b></p>"
+             "<p style='color:#666;'>Connected = solid ON &nbsp; | &nbsp; Disconnected/connecting = blinking</p>"
+             "<form action='/led_test' method='POST' style='display:inline;'>"
+             "<button name='GREEN' value='ON' type='submit' style='margin:4px;'>TEST WIFI LED ON</button>"
+             "<button name='GREEN' value='OFF' type='submit' style='margin:4px; background-color:#888;'>TEST WIFI LED OFF</button></form>"
+             "</div>",
+             wifi_led_cfg, wifi_status);
+    html += cardBuf;
+
+    snprintf(cardBuf, sizeof(cardBuf),
+             "<div class='card'>"
+             "<p><b>Reader LED</b> &nbsp; GPIO 2 &nbsp; | &nbsp; Configuration: <b>%s</b> &nbsp; | &nbsp; STR-02 Status: <b>%s</b></p>"
+             "<p style='color:#666;'>Reader connected = solid ON &nbsp; | &nbsp; Reader disconnected = OFF</p>"
+             "<form action='/led_test' method='POST' style='display:inline;'>"
+             "<button name='RED' value='ON' type='submit' style='margin:4px;'>TEST READER LED ON</button>"
+             "<button name='RED' value='OFF' type='submit' style='margin:4px; background-color:#888;'>TEST READER LED OFF</button></form>"
+             "</div>",
+             reader_led_cfg, reader_status);
+    html += cardBuf;
+
+    html += cssH1line;
+    html += "</p>";
+    return html;
+  }
+  case 8:
+  {
+    String html = "<h1>Live Device Logs</h1>"
+                  "<div class='card'>"
+                  "<div class='terminal-box' id='live_logs_console'>Loading logs...</div>"
+                  "<div style='margin-top:10px;'>"
+                  "<button onclick=\"fetchLogs()\" style='margin-right:8px;'>REFRESH LOGS</button>"
+                  "<a href='/logs' style='display:inline-block; background-color:#00563c; color:white; padding:6px 14px; text-decoration:none; border-radius:5px; font-weight:bold; font-size:13px;'>FULL SCREEN LOGS</a>"
+                  "<a href='/download_7day_logs' style='display:inline-block; background-color:#00563c; color:white; padding:6px 14px; text-decoration:none; border-radius:5px; font-weight:bold; font-size:13px;'>DOWNLOAD LAST 7 DAYS LOGS</a>"
+                  "</div>"
+                  "</div>";
+
+    html += "<script>\
+function fetchLogs() {\
+  fetch('/esplogs')\
+    .then(function(r) { return r.text(); })\
+    .then(function(data) {\
+      var el = document.getElementById('live_logs_console');\
+      if (el) {\
+        var isAtBottom = (el.scrollHeight - el.clientHeight <= el.scrollTop + 40);\
+        el.innerText = data;\
+        if (isAtBottom) el.scrollTop = el.scrollHeight;\
+      }\
+    })\
+    .catch(function(e) { console.error('Logs error:', e); });\
+}\
+setInterval(fetchLogs, 1000);\
+fetchLogs();\
+</script>";
+
+    html += cssH1line;
+    html += "</p>";
+    return html;
+  }
+  case 9:
+  {
+    String html = "<form action='/get'><label>Refresh Page</label>"
+                  "<button name='REFRESH' value='REFRESH' type='submit'>REFRESH</button></form>";
+    html += cssH1line;
+    html += "</p>";
+
+    html += "<form action='/get'><label>Reset Device</label>"
+            "<button name='RESET' value='RESET' type='submit'>RESET</button></form>";
+    html += cssH1line;
+    html += "</p>";
+
+    html += "<form action='/clear_queue' method='POST'><label>Clear Tag Queue</label>"
+            "<button style='background-color: #a00000; width:150px;' type='submit'>CLEAR QUEUE</button></form>";
+    html += cssH1line;
+    html += "</p>";
+
+#ifdef ENABLE_REMOTE_LOG
+    html += cssButton("/logs", "Device Logs");
+    html += cssH1line;
+    html += "</p>";
+#endif
+
+    html += "</body></html>";
+    return html;
+  }
+  default:
+    return "";
+  }
+}
+
+void sendConfigPage(AsyncWebServerRequest *request)
+{
+  struct PageStreamState {
+    int currentSection = 0;
+    String currentChunk = "";
+    size_t chunkSent = 0;
+  };
+
+  auto state = std::make_shared<PageStreamState>();
+
+  request->sendChunked("text/html", [state](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
+    (void)index;
+    if (!buffer || maxLen == 0) return 0;
+
+    while (state->currentSection < TOTAL_CONFIG_SECTIONS || state->chunkSent < state->currentChunk.length()) {
+      if (state->chunkSent >= state->currentChunk.length()) {
+        if (state->currentSection >= TOTAL_CONFIG_SECTIONS) {
+          return 0;
+        }
+        state->currentChunk = getConfigPageSection(state->currentSection++);
+        state->chunkSent = 0;
+        if (state->currentChunk.length() == 0) {
+          continue;
+        }
+      }
+
+      size_t remaining = state->currentChunk.length() - state->chunkSent;
+      size_t toSend = (remaining < maxLen) ? remaining : maxLen;
+      memcpy(buffer, state->currentChunk.c_str() + state->chunkSent, toSend);
+      state->chunkSent += toSend;
+      return toSend;
+    }
+    return 0;
+  });
+}
+
+String generateHTML()
+{
+  return "";
+}
+
+
+/**************************************************************************************************************************************************/
+
+String ControlPage()
+{
+  String CHTML = " \
+      <!DOCTYPE html> \
+      <html> \
+      <head> \
+          <style> \
+              body { \
+                  font-family: Arial, sans-serif; \
+                  background-color: #f0f0f0; \
+              } \
+              h1 { \
+                  font-size: 120%; \
+                  text-align:left; \
+              } \
+              button { \
+              border-radius: 5px; \
+              height: 25px; \
+              cursor: pointer; \
+              transition: background-color 0.3s ease; \
+              } \
+          </style> \
+      </head> \
+      <body> \
+      <h1>Relay & AC Control</h1>";
+  CHTML += cssH1line + "</p>";
+
+  /******************************************************************************************************************************/
+
+  /* LED Control */
+
+  CHTML += "<h1>LED Control</h1></p>";
+  CHTML += " \
+      <form action='/control' method='POST'> \
+      <button name='GREEN' button style='color:green' value='ON' type='submit'>GREEN ON</button> \
+      <button name='GREEN' button style='color:red' value='OFF' type='submit'>GREEN OFF</button><br><br> \
+      <button name='RED' button style='color:green' value='ON' type='submit'>RED ON</button> \
+      <button name='RED' button style='color:red' value='OFF' type='submit'>RED OFF</button> <br><br>\
+      </form>";
+  CHTML += cssH1line + "</p>";
+
+  /******************************************************************************************************************************/
+
+  /* Input Output Control/Status */
+  CHTML += "<h1>Input Status and Output Control</h1></p>";
+
+  CHTML += "<form>";
+
+  for (int inp = 0; inp < MAX_INPUT; inp++)
+  {
+    String input = "";
+    String colour = "";
+    if (IN_Pin[inp].current == 0)
+    {
+      input = String(IN_Pin[inp].inname) + " LOW ";
+      colour = "GREEN";
+    }
+    else if (IN_Pin[inp].current == 1)
+    {
+      input = String(IN_Pin[inp].inname) + " HIGH ";
+      colour = "RED";
+    }
+    CHTML += "<label name=" + input + "label style=color:" + colour + ">" + input + "</label>";
+  }
+  CHTML += "</form><br><br><form action='/control' method='POST'>";
+  // for (int out = 0; out < MAX_OUTPUT; out++)
+  // {
+  //   CHTML += "<button name=" + OutRelay[out].oname + " button style=color:green value='ON' type='submit'>" + OutRelay[out].oname + " ON" + "</button>";
+  //   CHTML += "<button name=" + OutRelay[out].oname + " button style=color:red value='OFF' type='submit'>" + OutRelay[out].oname + " OFF" + "</button><br><br>";
+  // }
+
+  CHTML += "</form>";
+
+  CHTML += cssH1line + "</p>";
+
+  /******************************************************************************************************************************/
+
+  /* AC Models control */
+
+  // CHTML += "<h1>AC Control</h1></p>";
+
+  // CHTML += "<form action='/control' method='POST'>";
+
+  // // Dropdown for AC models
+  // CHTML += "<label for='acmodel' style='font-weight:bold; padding-right:20px;'>Select AC Model:</label>";
+  // CHTML += "<select name='acmodel' id='acmodel' id='acmode' style='width:250px; height:30px; border-radius:5px; font-weight:bold; cursor:pointer; background-color: #00563c; color:white; text-align:center;'>";
+  // CHTML += "<option selected='' disabled></option>";
+  // for (int i = 0; i < MAX_AC_MODELS; i++)
+  // {
+  //   CHTML += "<option value='" + String(ACModels[i].acmodel) + "'>" + String(i) + " - " + String(ACModels[i].acmodel) + "</option>";
+  // }
+  // CHTML += "</select><br><br>";
+
+  // // Dropdown for Mode
+  // CHTML += "<label for='acmode' style='font-weight:bold; padding-right:20px;'>Set Mode:       </label>";
+  // CHTML += "<select name='acmode' id='acmode' style='width:250px; height:30px; border-radius:5px; font-weight:bold; cursor:pointer; background-color: #00563c; color:white; text-align:center;'>";
+  // CHTML += "<option selected='' disabled></option>";
+  // CHTML += "<option value='0'>AUTO</option>";
+  // CHTML += "<option value='1'>COOL</option>";
+  // CHTML += "<option value='2'>DRY</option>";
+  // CHTML += "<option value='3'>FAN</option>";
+  // CHTML += "</select><br><br>";
+
+  // // Dropdown for Fan Speed
+  // CHTML += "<label for='fspeed' style='font-weight:bold; padding-right:20px;'>Set Fan Speed:  </label>";
+  // CHTML += "<select name='fspeed' id='fspeed' style='width:250px; height:30px; border-radius:5px; font-weight:bold; cursor:pointer; background-color: #00563c; color:white; text-align:center;'>";
+  // CHTML += "<option selected='' disabled></option>";
+  // CHTML += "<option value='0'>MIN</option>";
+  // CHTML += "<option value='1'>MED</option>";
+  // CHTML += "<option value='2'>MAX</option>";
+  // CHTML += "<option value='3'>AUTO</option>";
+  // CHTML += "</select><br><br>";
+
+  // // Dropdown for Temperature
+  // CHTML += "<label for='actemp' style='font-weight:bold; padding-right:20px;'>Set Temperature:</label>";
+  // CHTML += "<select name='actemp' id='actemp' style='width:250px; height:30px; border-radius:5px; font-weight:bold; cursor:pointer; background-color: #00563c; color:white; text-align:center;'>";
+  // CHTML += "<option selected='' disabled></option>";
+  // for (int i = 17; i < 30; i++)
+  // {
+  //   CHTML += "<option value'" + String(i) + "'>" + String(i) + "</option>";
+  // }
+  // CHTML += "</select><br><br>";
+
+  // // Dropdown for Swing
+  // CHTML += "<label for='fswing' style='font-weight:bold; padding-right:20px;'>Set Swing:  </label>";
+  // CHTML += "<select name='fswing' id='fswing' style='width:250px; height:30px; border-radius:5px; font-weight:bold; cursor:pointer; background-color: #00563c; color:white; text-align:center;'>";
+  // CHTML += "<option selected='' disabled></option>";
+  // CHTML += "<option value='1'>ON</option>";
+  // CHTML += "<option value='0'>OFF</option>";
+  // CHTML += "</select><br><br>";
+
+  // // Dropdown for ON/OFF
+  // CHTML += "<label for='acstate' style='font-weight:bold; padding-right:20px;'>Set State:      </label>";
+  // CHTML += "<select name='acstate' id='acstate' style='width:250px; height:30px; border-radius:5px; font-weight:bold; cursor:pointer; background-color: #00563c; color:white; text-align:center;'>";
+  // CHTML += "<option selected='' disabled></option>";
+  // CHTML += "<option value='1'>ON</option>";
+  // CHTML += "<option value='0'>OFF</option>";
+  // CHTML += "</select><br><br>";
+
+  // CHTML += "<button type='submit' id='acmode' style='width:100px; height:40px; border-radius:5px; font-weight:bold; cursor:pointer; background-color: #00563c; color:white; text-align:center;'>Submit</button>";
+
+  // CHTML += "</form>";
+
+  // CHTML += cssH1line + "</p>";
+
+  /******************************************************************************************************************************/
+
+  /* Return to Config Page  */
+
+  CHTML += "<h1>Return to Configuration Page</h1></p>";
+
+  CHTML += cssButton("/config", "Configuration Page");
+
+  CHTML += "</form></body></html>";
+
+  return (CHTML);
+}
+
+/**************************************************************************************************************************************************/
+
+String responseMessage = "Press Command Button to Begin";
+
+String ReceiverPage()
+{
+  String recvHTML = "\
+  <!DOCTYPE HTML>\
+  <html>\
+  <head>\
+  <title>IR Receiver Transmitter Page</title>\
+  <meta name='viewport' content='width=device-width, initial-scale=1'>\
+  <style>\
+  body { \
+    font-family: Arial, sans-serif; \
+    background-color: #f0f0f0; \
+        }\
+  div {\
+    margin-bottom: 10px;\
+    } \
+  h1 {\
+    font-size: 120%; \
+    text-align:left;\
+    }\
+  label {\
+  display: inline-block;\
+  width: 170px;\
+  text-align: left;\
+    } \
+  input {\
+    display: inline-block;\
+    width: 150px;\
+    text-align: center;\
+    } \
+  button {\
+    display: inline-block;\
+    text-align: center;\
+    font-weight: bold;\
+    width: 150px; \
+    padding: 5px; \
+    border-radius: \
+    5px; \
+    margin-right: 10px;\
+    background-color: #00563c; \
+    color: white; \
+    cursor: pointer; \
+    transition: background-color 0.3s ease; \
+    }\
+  button:hover { \
+    background-color: #45a049; \
+    } \
+  </style>";
+
+  recvHTML += "<script>\
+    function sendCommand(command) {\
+      fetch('/recv_command',\
+              {\
+                method: 'POST',\
+                headers: {\
+                'Content-Type': 'application/x-www-form-urlencoded'\
+              },\
+                body: 'message='+command\
+          })\
+          .then(response => response.text())\
+          .then(data => {\
+                  document.getElementById('statusLabel').innerText = data\
+                })\
+          .catch(error => console.error('Error:', error));\
+        }\
+    function testCommand(command) {\
+      fetch('/send_command',\
+              {\
+                method: 'POST',\
+                headers: {\
+                'Content-Type': 'application/x-www-form-urlencoded'\
+              },\
+                body: 'message='+command\
+          })\
+          .then(response => response.text())\
+          .then(data => {\
+                  document.getElementById('statusLabel').innerText = data\
+                })\
+          .catch(error => console.error('Error:', error));\
+        }\
+    function saveCommand(command) {\
+      fetch('/save_command',\
+              {\
+                method: 'POST',\
+                headers: {\
+                'Content-Type': 'application/x-www-form-urlencoded'\
+              },\
+                body: 'message='+command\
+          })\
+          .then(response => response.text())\
+          .then(data => {\
+                  document.getElementById('statusLabel').innerText = data\
+                })\
+          .catch(error => console.error('Error:', error));\
+        }\
+    function updateLabel() {\
+      fetch('/get_flag_state')\
+      .then(response => response.text())\
+      .then(data => {\
+              document.getElementById('statusLabel').innerText = data;\
+            })\
+      .catch(error => console.error('Error:', error));\
+      }\
+  updateLabel();\
+  setInterval(updateLabel, 1000)</script></head>";
+
+  recvHTML += "<body><h2>IR Configuration Page</h2>";
+  recvHTML += "<h1>Welcome to the IR Receiver Transmitter Page!</h1>";
+  recvHTML += "<label>Status: </label><label class='labelClass' id='statusLabel' style='display: inline-block; width:500px; margin: 10px;' for='input2'>" + responseMessage + "</label><br>";
+  recvHTML += cssH1line;
+
+  // for (int i = 0; i < MAX_IR_COMMANDS; i++)
+  // {
+  //   recvHTML += "<button onclick=\"sendCommand('" + ACCommand[i].commName + "')\">" + ACCommand[i].commName + "</button>";
+
+  //   recvHTML += "<button onclick=\"saveCommand('" + ACCommand[i].commName + "')\" type=\"button\">Save</button>";
+
+  //   recvHTML += "<button onclick=\"testCommand('" + ACCommand[i].commName + "')\" type=\"button\">Test</button><br>";
+  //   recvHTML += cssH1line + "</p>";
+  // }
+
+  recvHTML += cssButton("/file", "Save File");
+
+  recvHTML += cssButton("/download", "Download File");
+
+  recvHTML += "<br><br>";
+
+  recvHTML += cssH1line + "</p>";
+
+  recvHTML += "<h1>Return to Configuration Page</h1></p>";
+
+  recvHTML += cssButton("/config", "Configuration Page");
+
+  recvHTML += "</body></html>";
+  return recvHTML;
+}
+
+String formatSerialNumber(uint64_t serial)
+{
+  char serialStr[24];
+  snprintf(serialStr, sizeof(serialStr), "%llu", serial);
+  return String(serialStr);
+}
+
+
+
+
+
+
+
+
+#ifdef ENABLE_REMOTE_LOG
+String generateLogHTML()
+{
+  String HTML = "\
+          <!DOCTYPE html>\
+          <html>\
+          <head>\
+          <title></title>\
+          <style>\
+              body {\
+                  font-family: Arial, sans-serif;\
+                  background-color: #f0f0f0;\
+              }\
+              .container { \
+              margin: auto; \
+              width: 50%; \
+              background-color: white; \
+              padding: 20px; \
+              border-radius: 10px; \
+              box-shadow: 0px 0px 10px 0px rgba(0, 0, 0, 0.1); \
+          } \
+          </style>\
+          <script>\
+            function updateLabel()\
+              {\
+                fetch('/esplogs')\
+                    .then(response => response.text())\
+                    .then(data => {\
+                        document.getElementById('label').innerHTML = data.replace(/\\n/g, '<br>');\
+                    })\
+                    .catch(error => console.error('Error:', error));\
+              }\
+            setInterval(updateLabel, 1000); \
+      </script>\
+      </head>\
+      <body>\
+      <div class='container'> \
+      <label id = 'label'> Loading...</label>\
+      </div>\
+      </body>\
+      </html>\
+      ";
+  return HTML;
+}
+#endif
+void SetupHTTPServer()
+{
+  configPageRoutes();
+  controlPageRoutes();
+  receiverPageRoutes();
+ 
+
+  /**************************************************************************************************************************/
+
+  /*  HOME PAGE on Port 80  */
+  Asy_server.on("/", HTTP_GET, [](AsyncWebServerRequest *request)
+  {
+    ESP_LOGI(TAG, "Port 80: Serving config for GET / from %s", request->client()->remoteIP().toString().c_str());
+    sendConfigPage(request);
+  });
+
+#ifdef ENABLE_REMOTE_LOG
+  logRoutes();
+#endif
+
+  // Captive Portal Endpoints for Android, iOS, Windows
+  Asy_server.on("/generate_204", HTTP_GET, [](AsyncWebServerRequest *request) {
+    ESP_LOGI(TAG, "Captive portal probe %s from %s", request->url().c_str(), request->client()->remoteIP().toString().c_str());
+    sendConfigPage(request);
+  });
+  Asy_server.on("/gen_204", HTTP_GET, [](AsyncWebServerRequest *request) {
+    ESP_LOGI(TAG, "Captive portal probe %s from %s", request->url().c_str(), request->client()->remoteIP().toString().c_str());
+    sendConfigPage(request);
+  });
+  Asy_server.on("/hotspot-detect.html", HTTP_GET, [](AsyncWebServerRequest *request) {
+    ESP_LOGI(TAG, "Captive portal probe %s from %s", request->url().c_str(), request->client()->remoteIP().toString().c_str());
+    sendConfigPage(request);
+  });
+  Asy_server.on("/ncsi.txt", HTTP_GET, [](AsyncWebServerRequest *request) {
+    ESP_LOGI(TAG, "Captive portal probe %s from %s", request->url().c_str(), request->client()->remoteIP().toString().c_str());
+    sendConfigPage(request);
+  });
+  Asy_server.on("/connecttest.txt", HTTP_GET, [](AsyncWebServerRequest *request) {
+    ESP_LOGI(TAG, "Captive portal probe %s from %s", request->url().c_str(), request->client()->remoteIP().toString().c_str());
+    sendConfigPage(request);
+  });
+
+  Asy_server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest *request) {
+    request->send(204);
+  });
+
+  Asy_server.onNotFound([](AsyncWebServerRequest *request)
+  {
+    ESP_LOGI(TAG, "Port 80 NotFound: %s from %s -> serving config", request->url().c_str(), request->client()->remoteIP().toString().c_str());
+    sendConfigPage(request);
+  });
+
+  Asy_server.begin();
+
+  // Secondary Port 8080 server for backwards compatibility
+  Asy_server_8080.on("/", HTTP_GET, [](AsyncWebServerRequest *request)
+  {
+    ESP_LOGI(TAG, "Port 8080: Serving config for GET / from %s", request->client()->remoteIP().toString().c_str());
+    sendConfigPage(request);
+  });
+  Asy_server_8080.on("/config", HTTP_GET, [](AsyncWebServerRequest *request)
+  {
+    ESP_LOGI(TAG, "Port 8080: Serving /config to %s", request->client()->remoteIP().toString().c_str());
+    sendConfigPage(request);
+  });
+  Asy_server_8080.on("/api/telemetry", HTTP_GET, [](AsyncWebServerRequest *request)
+  {
+    rfid_telemetry_t telem = rfid_reader_get_telemetry();
+    bool reader_conn = rfid_reader_is_connected();
+    bool wifi_conn = (WiFi.status() == WL_CONNECTED);
+    int wifi_rssi = rssi_network_strenght_dBm;
+    size_t queue_cnt = http_push_get_queue_count();
+
+    rfid_recent_tag_t recent[RFID_RECENT_TAGS_MAX];
+    size_t recent_cnt = rfid_reader_get_recent_tags(recent, RFID_RECENT_TAGS_MAX);
+
+    String json = "{";
+    json += "\"connected\":" + String(reader_conn ? "true" : "false") + ",";
+    json += "\"total_scanned\":" + String(telem.total_scanned_count) + ",";
+    json += "\"unique_scanned\":" + String(telem.unique_scanned_count) + ",";
+    json += "\"queue_count\":" + String(queue_cnt) + ",";
+    json += "\"wifi_connected\":" + String(wifi_conn ? "true" : "false") + ",";
+    json += "\"wifi_ssid\":\"" + String(wifi_conn ? WiFi.SSID().c_str() : MyConf.E_SSID) + "\",";
+    json += "\"wifi_ip\":\"" + String(wifi_conn ? WiFi.localIP().toString().c_str() : "0.0.0.0") + "\",";
+    json += "\"wifi_rssi\":" + String(wifi_rssi) + ",";
+    json += "\"last_epc\":\"" + String(telem.last_scanned_epc) + "\",";
+    json += "\"last_time\":\"" + String(telem.last_scanned_time) + "\",";
+    json += "\"recent_tags\":[";
+    for (size_t i = 0; i < recent_cnt; i++) {
+      if (i > 0) json += ",";
+      json += "{\"epc\":\"" + String(recent[i].epc) + "\",";
+      json += "\"time\":\"" + String(recent[i].time) + "\",";
+      json += "\"matched\":" + String(recent[i].matched ? "true" : "false") + "}";
+    }
+    json += "]}";
+    request->send(200, "application/json", json);
+  });
+  Asy_server_8080.onNotFound([](AsyncWebServerRequest *request)
+  {
+    ESP_LOGI(TAG, "Port 8080 NotFound: %s from %s -> serving config", request->url().c_str(), request->client()->remoteIP().toString().c_str());
+    sendConfigPage(request);
+  });
+  Asy_server_8080.begin();
+
+  ESP_LOGI(TAG, "Async Servers Setup complete (Port 80 & Port 8080 active)");
+}
+
+#ifdef ENABLE_REMOTE_LOG
+void logRoutes()
+{
+
+  // Setup the web server route for logs
+  Asy_server.on("/logs", HTTP_GET, [](AsyncWebServerRequest *request)
+                { 
+                  // request->send(200, "text/plain", log_buffer);
+                  request->send(200, "text/html", generateLogHTML()); });
+  Asy_server.on("/esplogs", HTTP_GET, [](AsyncWebServerRequest *request)
+                { request->send(200, "text/plain", log_buffer); });
+  Asy_server.on("/download_7day_logs", HTTP_GET,
+                [](AsyncWebServerRequest *request)
+  {
+    if (!create_7day_log_bundle())
+    {
+      request->send(
+          500,
+          "text/plain",
+          "Unable to create 7-day log export.");
+      return;
+    }
+
+    request->send(
+        SPIFFS,
+        "/Trial_Cavity_Last_7_Days_Logs.txt",
+        "text/plain",
+        true);
+  });
+}
+#endif
+
+static bool validate_header_config(const char* header_cfg) {
+    if (!header_cfg || !header_cfg[0]) return true;
+
+    char temp[150];
+    strncpy(temp, header_cfg, sizeof(temp) - 1);
+    temp[sizeof(temp) - 1] = '\0';
+
+    char* token = strtok(temp, ", \t\n\r");
+    while (token != nullptr) {
+        size_t len = strlen(token);
+        if (len > 0) {
+            if (len != 4) {
+                return false;
+            }
+            for (size_t i = 0; i < len; i++) {
+                if (!isxdigit((unsigned char)token[i])) {
+                    return false;
+                }
+            }
+        }
+        token = strtok(nullptr, ", \t\n\r");
+    }
+    return true;
+}
+
+void configPageRoutes()
+{
+  static bool routes_registered = false;
+  if (routes_registered)
+  {
+    return;
+  }
+  routes_registered = true;
+
+
+  Asy_server.on("/api/telemetry", HTTP_GET, [](AsyncWebServerRequest *request)
+  {
+    rfid_telemetry_t telem = rfid_reader_get_telemetry();
+    bool reader_conn = rfid_reader_is_connected();
+    bool wifi_conn = (WiFi.status() == WL_CONNECTED);
+    int wifi_rssi = rssi_network_strenght_dBm;
+    size_t queue_cnt = http_push_get_queue_count();
+
+    rfid_recent_tag_t recent[RFID_RECENT_TAGS_MAX];
+    size_t recent_cnt = rfid_reader_get_recent_tags(recent, RFID_RECENT_TAGS_MAX);
+
+    String json = "{";
+    json += "\"connected\":" + String(reader_conn ? "true" : "false") + ",";
+    json += "\"total_scanned\":" + String(telem.total_scanned_count) + ",";
+    json += "\"unique_scanned\":" + String(telem.unique_scanned_count) + ",";
+    json += "\"queue_count\":" + String(queue_cnt) + ",";
+    json += "\"wifi_connected\":" + String(wifi_conn ? "true" : "false") + ",";
+    json += "\"wifi_ssid\":\"" + String(wifi_conn ? WiFi.SSID().c_str() : MyConf.E_SSID) + "\",";
+    json += "\"wifi_ip\":\"" + String(wifi_conn ? WiFi.localIP().toString().c_str() : "0.0.0.0") + "\",";
+    json += "\"wifi_rssi\":" + String(wifi_rssi) + ",";
+    json += "\"last_epc\":\"" + String(telem.last_scanned_epc) + "\",";
+    json += "\"last_time\":\"" + String(telem.last_scanned_time) + "\",";
+    json += "\"recent_tags\":[";
+    for (size_t i = 0; i < recent_cnt; i++) {
+      if (i > 0) json += ",";
+      json += "{\"epc\":\"" + String(recent[i].epc) + "\",";
+      json += "\"time\":\"" + String(recent[i].time) + "\",";
+      json += "\"matched\":" + String(recent[i].matched ? "true" : "false") + "}";
+    }
+    json += "]}";
+    request->send(200, "application/json", json);
+  });
+
+  Asy_server.on("/config", HTTP_GET, [](AsyncWebServerRequest *request)
+  {
+    ESP_LOGI(TAG, "Port 80: Serving /config to %s", request->client()->remoteIP().toString().c_str());
+    sendConfigPage(request);
+  });
+
+  Asy_server.on("/clear_queue", HTTP_GET, [](AsyncWebServerRequest *request)
+  {
+    bool cleared = http_push_clear_queue();
+    request->send(200, "text/html", indexPage("Clear Queue", cleared ? "Queue cleared successfully (0 EPCs remaining)." : "Failed to clear queue.", "Return to Config Page", "/config"));
+  });
+
+  Asy_server.on("/clear_queue", HTTP_POST, [](AsyncWebServerRequest *request)
+  {
+    bool cleared = http_push_clear_queue();
+    request->send(200, "text/html", indexPage("Clear Queue", cleared ? "Queue cleared successfully (0 EPCs remaining)." : "Failed to clear queue.", "Return to Config Page", "/config"));
+  });
+
+  auto handle_wifi_connect = [](AsyncWebServerRequest *request) {
+    String action = "";
+    if (request->hasParam("action", true)) action = request->getParam("action", true)->value();
+    else if (request->hasParam("action")) action = request->getParam("action")->value();
+
+    if (action == "new") {
+      String ssid = "";
+      String pass = "";
+      int dhcp = 1;
+
+      if (request->hasParam("ssid", true)) ssid = request->getParam("ssid", true)->value();
+      else if (request->hasParam("ssid")) ssid = request->getParam("ssid")->value();
+
+      if (request->hasParam("pass", true)) pass = request->getParam("pass", true)->value();
+      else if (request->hasParam("pass")) pass = request->getParam("pass")->value();
+
+      if (request->hasParam("dhcp", true)) dhcp = request->getParam("dhcp", true)->value().toInt();
+      else if (request->hasParam("dhcp")) dhcp = request->getParam("dhcp")->value().toInt();
+
+      ssid.trim();
+      pass.trim();
+
+      if (ssid.length() == 0) {
+        request->send(200, "text/html", indexPage("Wi-Fi Error", "SSID cannot be blank!", "Return to Config", "/config"));
+        return;
+      }
+
+      strncpy(MyConf.E_SSID, ssid.c_str(), sizeof(MyConf.E_SSID) - 1);
+      MyConf.E_SSID[sizeof(MyConf.E_SSID) - 1] = '\0';
+
+      strncpy(MyConf.E_WPSWD, pass.c_str(), sizeof(MyConf.E_WPSWD) - 1);
+      MyConf.E_WPSWD[sizeof(MyConf.E_WPSWD) - 1] = '\0';
+
+      MyConf.E_DHCP = dhcp;
+      writeEEPROM(0, sizeof(MyConf), (char *)&MyConf);
+
+      ESP_LOGI(TAG, "Saved new Wi-Fi credentials to EEPROM: %s", MyConf.E_SSID);
+
+      wifi_obj.force_connect(MyConf.E_SSID, MyConf.E_WPSWD, MyConf.E_DHCP);
+
+      uint32_t q = http_push_get_queue_count();
+      String msg = "New Wi-Fi saved to EEPROM. Connecting to '" + ssid + "'... Pending queue of " + String(q) + " tags will automatically sync to cloud once connected.";
+      request->send(200, "text/html", indexPage("Wi-Fi Connecting", msg, "Return to Config Page", "/config"));
+    } else {
+      // Connect to stored Wi-Fi
+      ESP_LOGI(TAG, "Forcing connection to stored Wi-Fi: %s", MyConf.E_SSID);
+      wifi_obj.force_connect(MyConf.E_SSID, MyConf.E_WPSWD, MyConf.E_DHCP);
+
+      uint32_t q = http_push_get_queue_count();
+      String msg = "Connecting to stored Wi-Fi '" + String(MyConf.E_SSID) + "'... Pending queue of " + String(q) + " tags will automatically sync to cloud once connected.";
+      request->send(200, "text/html", indexPage("Wi-Fi Connecting", msg, "Return to Config Page", "/config"));
+    }
+  };
+
+  auto handle_sync_now = [](AsyncWebServerRequest *request) {
+    uint32_t q = http_push_get_queue_count();
+    if (WiFi.status() == WL_CONNECTED) {
+      http_push_notify_reconnect();
+      String msg = "Cloud synchronization triggered! Queue of " + String(q) + " tags is syncing to the cloud URL.";
+      request->send(200, "text/html", indexPage("Cloud Syncing", msg, "Return to Config Page", "/config"));
+    } else {
+      String msg = "Device is currently disconnected from Wi-Fi (" + String(q) + " tags pending in queue). Please use 'Connect to Store Wi-Fi' first.";
+      request->send(200, "text/html", indexPage("Wi-Fi Offline", msg, "Return to Config Page", "/config"));
+    }
+  };
+
+  Asy_server.on("/wifi_connect", HTTP_GET, handle_wifi_connect);
+  Asy_server.on("/wifi_connect", HTTP_POST, handle_wifi_connect);
+  Asy_server.on("/sync_now", HTTP_GET, handle_sync_now);
+  Asy_server.on("/sync_now", HTTP_POST, handle_sync_now);
+
+  Asy_server_8080.on("/wifi_connect", HTTP_GET, handle_wifi_connect);
+  Asy_server_8080.on("/wifi_connect", HTTP_POST, handle_wifi_connect);
+  Asy_server_8080.on("/sync_now", HTTP_GET, handle_sync_now);
+  Asy_server_8080.on("/sync_now", HTTP_POST, handle_sync_now);
+
+  Asy_server.on("/get", HTTP_GET, [](AsyncWebServerRequest *request)
+                {
+    String inputMessage;
+    String inputParam;
+    byte i, received;
+    received = 0;
+    bool F_RefreshPage = 0;
+    char a_s[150];
+    for (i = 0; i < MAX_OTHER_PARA; i++) {
+      if (request->hasParam(OtherSysPara[i].ParaName)) {
+        received = 1;
+        inputMessage = request->getParam(OtherSysPara[i].ParaName)->value();
+        inputParam = OtherSysPara[i].ParaName;
+        inputMessage.trim();
+        inputMessage.toCharArray(a_s, sizeof(a_s));
+        if (OtherSysPara[i].command == 48) { // MYCONF_HEADER_CFG_COMMAND = 48
+          if (!validate_header_config(a_s)) {
+            request->send(200, "text/html", indexPage("", "Error: Pls enter correct header (exactly 4 hex characters per prefix, e.g. 3036, 3035).", "Return to Config Page", "/config"));
+            return;
+          }
+        }
+        if (OtherSysPara[i].command == 9) { // MYCONF_ASPSWD_COMMAND = 9
+          if (strlen(a_s) < 8) {
+            request->send(200, "text/html", indexPage("", "Error: AP Password must be at least 8 characters long for WPA2 security.", "Return to Config Page", "/config"));
+            return;
+          }
+        }
+        if (OtherSysPara[i].command == MYCONF_RFID_POWER_COMMAND)
+        {
+          int power = atoi(a_s);
+          if (power < 0 || power > 30) {
+            request->send(200, "text/html", indexPage("", "Error: RFID power must be between 0 and 30.", "Return to Config Page", "/config"));
+            return;
+          }
+          esp_err_t rfid_err = rfid_reader_set_power(static_cast<uint8_t>(power));
+          if (rfid_err != ESP_OK) {
+            request->send(200, "text/html", indexPage("", "Error: RFID reader did not accept the power setting.", "Return to Config Page", "/config"));
+            return;
+          }
+        }
+        if (OtherSysPara[i].command == MYCONF_RFID_WORK_MODE_COMMAND) {
+          int work_mode = atoi(a_s);
+          if (work_mode < 0 || work_mode > 1) {
+            request->send(200, "text/html", indexPage("", "Error: RFID work mode must be 0 (answer) or 1 (active).", "Return to Config Page", "/config"));
+            return;
+          }
+          esp_err_t rfid_err = rfid_reader_set_work_mode(static_cast<uint8_t>(work_mode));
+          if (rfid_err != ESP_OK) {
+            request->send(200, "text/html", indexPage("", "Error: RFID reader did not accept the work-mode setting.", "Return to Config Page", "/config"));
+            return;
+          }
+        }
+        if (OtherSysPara[i].command == MYCONF_READER_BUZZER_ENABLE_COMMAND) {
+          int buzzer_en = atoi(a_s);
+          if (buzzer_en != 0 && buzzer_en != 1) {
+            request->send(200, "text/html", indexPage("", "Error: Reader Buzzer must be 0 (Disabled) or 1 (Enabled).", "Return to Config Page", "/config"));
+            return;
+          }
+        }
+        if (OtherSysPara[i].command == MYCONF_READER_TYPE_COMMAND) {
+          int r_type = atoi(a_s);
+          if (r_type < 0 || r_type > 1) {
+            request->send(200, "text/html", indexPage("", "Error: Reader Type must be 0 (STR-02) or 1 (DR90X).", "Return to Config Page", "/config"));
+            return;
+          }
+        }
+        if(OtherSysPara[i].Settable == 1)
+        {
+          setParameter(i, a_s);
+        }
+
+        if (OtherSysPara[i].command == MYCONF_READER_TYPE_COMMAND)
+        {
+          // Do not switch the live USB reader from inside the web-request task.
+          // Save the selected reader type and apply it on the next boot. This
+          // avoids stopping/restarting the USB task while AsyncWebServer is
+          // handling the configuration request.
+          ESP_LOGI(TAG, "Reader Type set to %s; will apply after EEPROM save", a_s);
+          F_ResetDevice = 2;
+        }
+
+        if (OtherSysPara[i].command == MYCONF_WIFI_LED_ENABLE_COMMAND)
+        {
+          led_apply_wifi_enable(MyConf.E_WIFI_LED_ENABLE != 0);
+          if (MyConf.E_WIFI_LED_ENABLE != 0)
+          {
+            if (WiFi.status() == WL_CONNECTED)
+            {
+              GREEN.on();
+              GREEN.OnTime = 0;
+              GREEN.OffTime = 0;
+            }
+            else
+            {
+              GREEN.Blink(5, 5, 1);
+            }
+          }
+        }
+        else if (OtherSysPara[i].command == MYCONF_READER_LED_ENABLE_COMMAND)
+        {
+          led_apply_reader_enable(MyConf.E_READER_LED_ENABLE != 0);
+          if (MyConf.E_READER_LED_ENABLE != 0 && rfid_reader_is_connected())
+          {
+            RED.on();
+            RED.OnTime = 0;
+            RED.OffTime = 0;
+          }
+        }
+        else if (OtherSysPara[i].command == MYCONF_READER_BUZZER_ENABLE_COMMAND)
+        {
+          rfid_reader_set_buzzer_enable(MyConf.E_READER_BUZZER_ENABLE != 0);
+        }
+
+        C_SaveConfigHTTP = 1;
+        ESP_LOGI(TAG, "Updating %s to %s", OtherSysPara[i].ParaName, a_s);
+        break;
+      }
+    }
+
+    if (!received) {
+      if (request->hasParam("RESET")) {
+        inputMessage = "No message sent -RESET_DEV";
+        inputParam = "RESET_DEV";
+        F_ResetDevice = 1;
+        ESP_LOGI(TAG, "Resetting Device");
+      }
+      if (request->hasParam("REFRESH")) {
+        inputMessage = "No message sent -REFRESH_DEV";
+        inputParam = "REFRESH_DEV";
+        F_RefreshPage = 1;
+        ESP_LOGI(TAG, "Refreshing Config Page");
+      } else {
+        inputMessage = "No message sent";
+        inputParam = "none";
+        ESP_LOGE(TAG, "%s", inputMessage.c_str());
+      }
+    }
+    if (F_RefreshPage == 0 && F_ResetDevice == 0) {
+      request->send(200, "text/html", indexPage("", "Parameter: " + inputParam + " updated with value: " + inputMessage, "Return to Config Page", "/config"));
+    } else if (F_RefreshPage == 1) {
+      delay(50);
+      request->redirect("/config");
+    } else if (F_ResetDevice == 2) {
+
+      request->send(200, "text/html",
+                    indexPage("", "Reader Type saved. Device will restart...",
+                              "Return to Home Page", "/"));
+      // Do NOT restart here.
+      // main.cpp waits until C_SaveConfigHTTP becomes 0 after EEPROM.commit().
+    } else if (F_ResetDevice == 1) {
+
+      request->send(200, "text/html",
+                    indexPage("", "Resetting Device...",
+                              "Return to Home Page", "/"));
+      delay(1000);
+      esp_restart();
+    } });
+}
+
+void controlPageRoutes()
+{
+  Asy_server.on("/led_test", HTTP_POST, [](AsyncWebServerRequest *request)
+  {
+    if (request->hasParam("GREEN", true))
+    {
+      if (request->getParam("GREEN", true)->value() == "ON") GREEN.on();
+      else GREEN.off();
+      GREEN.OnTime = 0;
+      GREEN.OffTime = 0;
+    }
+
+    if (request->hasParam("RED", true))
+    {
+      if (request->getParam("RED", true)->value() == "ON") RED.on();
+      else RED.off();
+      RED.OnTime = 0;
+      RED.OffTime = 0;
+    }
+
+    request->send(200, "text/html", indexPage("LED Test", "LED test command applied. Return to the Configuration Page to see the current Wi-Fi/reader status.", "Configuration Page", "/config"));
+  });
+
+  Asy_server.on("/accontrol", HTTP_GET, [](AsyncWebServerRequest *request)
+                { request->send(200, "text/html", ControlPage()); });
+
+  Asy_server.on("/control", HTTP_POST, [](AsyncWebServerRequest *request)
+                {
+    int numArgs = request->args();  // Get the number of arguments received
+
+    ESP_LOGI(TAG, "Number of arguments received: %d", numArgs);
+
+    for (int i = 0; i < numArgs; i++) {
+      ESP_LOGI(TAG, "Arg %d: %s = %s", i, (request->argName(i)).c_str(), (request->arg(i)).c_str());
+    }
+    // if (request->hasArg("GREEN")) {
+    //   if (request->arg("GREEN") == "ON") {
+    //     GREEN.on();
+    //     delay(1500);
+
+    //   } else if (request->arg("GREEN") == "OFF") {
+    //     GREEN.off();
+    //     delay(1500);
+    //   }
+    // }
+
+    // if (request->hasArg("RED")) {
+    //   if (request->arg("RED") == "ON") {
+    //     RED.on();
+    //     delay(1500);
+
+    //   } else if (request->arg("RED") == "OFF") {
+    //     RED.off();
+    //     delay(1500);
+    //   }
+    // }
+    // for (int i = 0; i < MAX_OUTPUT; i++) {
+    //   if (request->hasArg((OutRelay[i].oname).c_str())) {
+    //     if (request->arg(OutRelay[i].oname) == "ON") {
+    //       ESP_LOGI(TAG, "Received ON request for %s", (OutRelay[i].oname).c_str());
+    //       OutRelay[i].on();
+    //     } else if (request->arg(OutRelay[i].oname) == "OFF") {
+    //       ESP_LOGI(TAG, "Received OFF request for %s", (OutRelay[i].oname).c_str());
+    //       OutRelay[i].off();
+    //     }
+    //   }
+    // }
+
+    // for (int i = 0; i < MAX_AC_MODELS; i++) {
+    //   // if (request->hasArg(ACModels[i].acmodel)) {
+    //   if (request->arg("acmodel") == ACModels[i].acmodel) {
+    //     ESP_LOGI(TAG, "Received Control request for %s", ACModels[i].acmodel);
+    //     if (request->hasArg("acstate")) {
+    //       ACValues.onoff = request->arg("acstate").toInt();
+    //     } else {
+    //       ACValues.onoff = 0;
+    //     }
+    //     if (request->hasArg("acmode")) {
+    //       ACValues.acmode = request->arg("acmode").toInt();
+    //     } else {
+    //       ACValues.acmode = 1;
+    //     }
+    //     if (request->hasArg("actemp")) {
+    //       ACValues.temp = request->arg("actemp").toInt();
+    //     } else {
+    //       ACValues.temp = 23;
+    //     }
+    //     if (request->hasArg("fspeed")) {
+    //       ACValues.fspeed = request->arg("fspeed").toInt();
+    //     } else {
+    //       ACValues.fspeed = 0;
+    //     }
+    //     if (request->hasArg("fswing")) {
+    //       ACValues.swing = request->arg("fswing").toInt();
+    //     } else {
+    //       ACValues.swing = 1;
+    //     }
+    //     strncpy(ACValues.modelstr, ACModels[i].acmodel, sizeof(ACValues.modelstr));
+    //     C_ACOnRepeat = MyConf.E_IR_REPEAT;
+    //     break;
+    //   }
+
+    //   // }
+    // }
+    // request->send(200, "text/html", ControlPage());
+    request->redirect("/accontrol"); });
+
+  Asy_server.on(
+      "/upload", HTTP_POST, [](AsyncWebServerRequest *request)
+      { request->send(200); },
+      [](AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final)
+      {
+        handleUpload(request, filename, index, data, len, final);
+      });
+}
+
+String stripColons(const String &value)
+{
+  String result = "";
+  for (size_t i = 0; i < value.length(); i++)
+  {
+    if (value[i] != ':')
+    {
+      result += value[i];
+    }
+  }
+  return result;
+}
+
+// String RegisterDevicePage()
+// {
+//     String serialNumber;
+
+//     if(strlen(MyConf.E_SERIAL_NUMBER) > 0)
+//     {
+//         serialNumber = String(MyConf.E_SERIAL_NUMBER);
+//     }
+//     else
+//     {
+//         serialNumber = stripColons(String(C_MAC_str));
+//     }
+
+//     String page = "<!DOCTYPE html>";
+//     page += "<html><head>";
+//     page += cssStyle;
+
+//     page += "<style>"
+//             ".row{"
+//             "display:flex;"
+//             "align-items:center;"
+//             "margin-bottom:15px;"
+//             "}"
+//             ".row label{"
+//             "width:150px;"
+//             "font-weight:bold;"
+//             "}"
+//             ".row input{"
+//             "width:180px;"
+//             "height:30px;"
+//             "margin-right:10px;"
+//             "text-align:center;"
+//             "}"
+//             "</style>";
+
+//     page += "</head><body>";
+
+//     page += "<h1>Register Device</h1>";
+//     page += cssH1line;
+
+//     /**************** Serial Number ****************/
+
+//     page += "<form action='/register_device' "
+//             "method='POST' style='display:block;'>";
+
+//     page += "<div class='row'>";
+
+//     page += "<label>Serial Number</label>";
+
+//     page += "<input type='text' "
+//             "name='serial' "
+//             "value='" + String(MyConf.E_SERIAL_NUMBER) + "'>";
+
+//     page += "<input type='submit' "
+//             "class='submit-button' "
+//             "value='Submit'>";
+
+//     page += "</div>";
+
+//     page += "</form>";
+
+//     /**************** SSL ****************/
+
+//     page += "<form action='/register_device' "
+//             "method='POST' style='display:block;'>";
+
+//     page += "<div class='row'>";
+
+//     page += "<label>SSL</label>";
+
+//     page += "<input type='number' "
+//             "name='ssl' "
+//             "min='0' "
+//             "max='1' "
+//             "value='" + String(MyConf.E_SSL) + "'>";
+
+//     page += "<input type='submit' "
+//             "class='submit-button' "
+//             "value='Submit'>";
+
+//     page += "</div>";
+
+//     page += "</form>";
+
+//     page += cssH1line;
+
+//     page += cssButton("/config",
+//                       "Configuration Page");
+
+//     page += "</body></html>";
+
+//     return page;
+// }
+void receiverPageRoutes()
+{
+  // Asy_server.on("/receive", HTTP_GET, [](AsyncWebServerRequest *request)
+  //               { request->send(200, "text/html", ReceiverPage()); });
+
+  // Asy_server.on("/register_device", HTTP_GET, [](AsyncWebServerRequest *request)
+  //               {
+  //   if (!request->authenticate(register_username, register_password)) {
+  //     return request->requestAuthentication();
+  //   }
+  //   request->send(200, "text/html", RegisterDevicePage()); });
+
+  // Asy_server.on("/register_device", HTTP_POST, [](AsyncWebServerRequest *request)
+  //               {
+  //   if (!request->authenticate(register_username, register_password)) {
+  //     return request->requestAuthentication();
+  //   }
+  //   String serialNumber = stripColons(String(C_MAC_str));
+  //   String sslValue = "0";
+  //   if (request->hasArg("ssl")) {
+  //     sslValue = request->arg("ssl");
+  //   }
+  //   request->send(200, "text/html", indexPage("", "Device registered successfully. Serial Number: " + serialNumber + " SSL: " + sslValue, "Return to Configuration Page", "/config")); });
+
+  // Asy_server.on("/register_device", HTTP_POST,
+  // [](AsyncWebServerRequest *request)
+  // {
+  //     if (!request->authenticate(register_username,
+  //                                register_password))
+  //     {
+  //         return request->requestAuthentication();
+  //     }
+
+  //     /* Serial Number */
+
+  //     if(request->hasArg("serial"))
+  //     {
+  //         String serialNumber =
+  //             request->arg("serial");
+
+  //         serialNumber.trim();
+
+  //         strncpy(
+  //             MyConf.E_SERIAL_NUMBER,
+  //             serialNumber.c_str(),
+  //             sizeof(MyConf.E_SERIAL_NUMBER)-1
+  //         );
+
+  //         MyConf.E_SERIAL_NUMBER[
+  //             sizeof(MyConf.E_SERIAL_NUMBER)-1
+  //         ] = '\0';
+
+  //         C_SaveConfigHTTP = 1;
+
+  //         ESP_LOGI(TAG,
+  //                  "Serial Number : %s",
+  //                  MyConf.E_SERIAL_NUMBER);
+  //     }
+
+  //     /* SSL */
+
+  //     if(request->hasArg("ssl"))
+  //     {
+  //         MyConf.E_SSL =
+  //             request->arg("ssl").toInt();
+
+  //         C_SaveConfigHTTP = 1;
+
+  //         ESP_LOGI(TAG,
+  //                  "SSL : %d",
+  //                  MyConf.E_SSL);
+  //     }
+
+  //     request->redirect("/register_device");
+  // });
+
+  Asy_server.on("/recv_command", HTTP_POST, [](AsyncWebServerRequest *request)
+                {
+    String message;
+    if (request->hasArg("message")) {
+      message = request->arg("message");
+    }
+    ESP_LOGI(TAG, "Button Clicked: %s", message.c_str());
+
+    F_irReceiverCommand = true;
+
+    request->send(200, "text/html", message); });
+
+  // Asy_server.on("/get_flag_state", HTTP_GET, [](AsyncWebServerRequest *request)
+  //               {
+  //   if (F_irReceiverCommand) {
+
+  //     if (F_faultreceive) {
+  //       F_faultreceive = false;
+  //       responseMessage = "Invalid Signal received; Resend IR Signal";
+  //     } else if (F_irSignalReceive) {
+  //       responseMessage = "Signal Received!";
+  //       F_irReceiverCommand = false;
+  //       F_irSignalReceive = false;
+  //     } else {
+  //       responseMessage = "Waiting for IR signal";
+  //     }
+  //     request->send(200, "text/plain", responseMessage);
+  //   } else {
+  //     request->send(200, "text/plain", responseMessage);
+  //   } });
+
+  // Asy_server.on("/send_command", HTTP_POST, [](AsyncWebServerRequest *request)
+  //               {
+  //   String xyz;
+  //   String transmitString;
+  //   if (request->hasArg("message")) {
+  //     xyz = request->arg("message");
+  //     for (int i = 0; i < MAX_IR_COMMANDS; i++) {
+  //       if (xyz == ACCommand[i].commName) {
+  //         transmitString = ACCommand[i].command;
+  //         break;
+  //       }
+  //     }
+  //     if (transmitSignal(transmitString)) {
+  //       responseMessage = "Transmitting " + xyz + " signal";
+
+  //       request->send(200, "text/html", responseMessage);
+  //     } else {
+  //       responseMessage = "Command Not Found";
+  //       request->send(200, "text/html", responseMessage);
+  //     }
+  //   } });
+
+  // Asy_server.on("/save_command", HTTP_POST, [](AsyncWebServerRequest *request)
+  //               {
+  //   String message;
+  //   if (hexString.length() > 0) {
+  //     if (request->hasArg("message")) {
+  //       message = request->arg("message");
+  //       if (hexString.length() > 0) {
+  //         saveSignal(message);
+  //         responseMessage = message + " Saved!";
+  //         request->send(200, "text/html", responseMessage);
+  //       } else {
+  //         request->send(200, "text/html", "Resend signal");
+  //       }
+  //     }
+  //   } });
+
+  // Asy_server.on("/file", HTTP_GET, [](AsyncWebServerRequest *request)
+  //               {
+  //   saveINI();
+  //   request->send(200, "text/html", indexPage("", "AC Commands Saved Successfully", "Return to Receiver Configuration", "/receive")); });
+
+  Asy_server.on("/download", HTTP_GET, [](AsyncWebServerRequest *request)
+                {
+    if (!SPIFFS.begin(true)) {
+      ESP_LOGE(TAG, "SPIFFS initialization failed!");
+      return;
+    } else {
+      request->send(SPIFFS, "/commands.ini", "/", true);
+    } });
+}
+
+File fsFile;
+
+void handleUpload(AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final)
+{
+
+  if (filename != "commands.ini")
+  {
+    ESP_LOGE(TAG, "File name is Wrong");
+    request->send(200, "text/html", indexPage("", "Rename the file to commands.ini and Upload again", "Return to Configuration Page", "/config"));
+    return;
+  }
+  if (!SPIFFS.begin(true))
+  {
+    ESP_LOGE(TAG, "SPIFFS initialization failed!");
+    request->send(200, "text/html", indexPage("", "Error occured while uploading", "Return to Configuration Page", "/config"));
+
+    return;
+  }
+
+  if (index == 0)
+  {
+    // Open file for writing at the start of the upload
+    String path = "/" + filename;
+    fsFile = SPIFFS.open(path, FILE_WRITE); // Changed to FILE_WRITE for better clarity
+    if (!fsFile)
+    {
+      ESP_LOGE(TAG, "Failed to open file for writing");
+      request->send(200, "text/html", indexPage("", "Error occured while uploading", "Return to Configuration Page", "/config"));
+
+      return;
+    }
+    ESP_LOGI(TAG, "Started writing file: %s", path.c_str());
+  }
+
+  if (len > 0)
+  {
+    // Write data to the file
+    size_t bytesWritten = fsFile.write(data, len);
+    if (bytesWritten != len)
+    {
+      ESP_LOGE(TAG, "Write error: Wrote %d instead of %d bytes", bytesWritten, len);
+      request->send(200, "text/html", indexPage("", "Error occured while uploading", "Return to Configuration Page", "/config"));
+
+      return;
+    }
+    ESP_LOGI(TAG, "Wrote %d bytes", len);
+  }
+
+  if (final)
+  {
+    fsFile.close();
+    ESP_LOGI(TAG, "File upload completed: %s", filename.c_str());
+    iniPath = iniPath + filename;
+    ESP_LOGI(TAG, "Uploaded file path: %s", iniPath.c_str());
+
+    // parseINI(iniPath.c_str());
+    // request->send(200, "text/html", indexPage("", "Upload Complete", "Return to Configuration Page", "/config"));
+  }
+}
